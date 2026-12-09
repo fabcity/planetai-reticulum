@@ -339,7 +339,7 @@ def take_hello(message, who: str, raw: str) -> None:
         log.info("hello from %s not kept: not an entry planetai hello writes", src)
         if ("hello", who) not in told:
             told.add(("hello", who))
-            reply(message.source_hash, "not kept: hello takes the entry planetai hello writes, and nothing else")
+            reply(message.source_hash, "not kept: hello takes the entry planetai hello writes, and nothing else", hold=False)
         return
     with inbox_lock:                                        # the file first: "received" only for what a restart keeps
         rows = dict(inbox, **{who: {"from": who, "at": int(time.time()), "entry": e}})
@@ -350,10 +350,10 @@ def take_hello(message, who: str, raw: str) -> None:
             inbox.clear()
             inbox.update(rows)
     if not saved:
-        reply(message.source_hash, "not kept: the inbox could not save it. Send it again later")
+        reply(message.source_hash, "not kept: the inbox could not save it. Send it again later", hold=False)
         return
     log.info("hello from %s kept: %s", src, e["name"])
-    reply(message.source_hash, "received: a person reads it before it is listed")
+    reply(message.source_hash, "received: a person reads it before it is listed", hold=False)
 
 
 def on_message(message):
@@ -416,7 +416,10 @@ def on_message(message):
 router.register_delivery_callback(on_message)
 
 
-def deliver(dest_hex: str, text: str, title: str = "") -> bool:
+def deliver(dest_hex: str, text: str, title: str = "", hold: bool = False) -> bool:
+    """Send DIRECT. With hold, a message that cannot be delivered goes to the hub's mailbox instead, to wait there until
+    its reader comes back. Only the bridge's replies hold: an alert that arrives hours late is wrong, and a hello is
+    answered while its sender waits."""
     try:
         dest_hash = bytes.fromhex(dest_hex)
     except ValueError:
@@ -431,13 +434,22 @@ def deliver(dest_hex: str, text: str, title: str = "") -> bool:
     if ident is None:
         log.warning("no path to %s yet; is that client announced and reachable?", dest_hex[:8]); return False
     dest = RNS.Destination(ident, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery")
-    msg = LXMF.LXMessage(dest, me, text, title=title or f"planetai {NODE}", desired_method=LXMF.LXMessage.DIRECT)
+    title = title or f"planetai {NODE}"
+    msg = LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.DIRECT)
+    if hold:
+        def to_hub(failed):
+            # the destination only, never the text: this bridge does not log what people read
+            if mailbox["hub"] is None:
+                log.info("to %s: not delivered, and no hub mailbox known", dest_hex[:8]); return
+            log.info("to %s: not delivered, left on the hub", dest_hex[:8])
+            router.handle_outbound(LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.PROPAGATED))
+        msg.register_failed_callback(to_hub)
     router.handle_outbound(msg)
     return True
 
 
-def reply(source_hash: bytes, text: str) -> None:
-    deliver(RNS.hexrep(source_hash, delimit=False), text)
+def reply(source_hash: bytes, text: str, hold: bool = True) -> None:
+    deliver(RNS.hexrep(source_hash, delimit=False), text, hold=hold)
 
 
 def interfaces() -> list:

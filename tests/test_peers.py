@@ -235,7 +235,7 @@ def bridge(dests):
     """A fresh container: the who-may-act block exec'd against DATA = d, as a restart would load it."""
     ns = {"os": os, "re": re, "json": json, "time": time, "threading": threading, "DATA": d, "DESTS": dests,
           "log": logging.getLogger("t"), "API": "http://app",
-          "httpx": fake_httpx, "RNS": fake_rns, "reply": lambda h, text: replies.append((h.hex(), text))}
+          "httpx": fake_httpx, "RNS": fake_rns, "reply": lambda h, text, hold=True: replies.append((h.hex(), text))}
     exec(compile(act_block, "bridge-act", "exec"), ns)     # noqa: S102
     return ns
 msg = lambda who, text, signed=True: fake(content=text.encode(), source_hash=bytes.fromhex(who),
@@ -442,6 +442,49 @@ chk("a malformed address is ignored and the last good one kept", len(calls) == 1
 mb3 = mailbox_ns(transport=True); calls.clear()
 mb3["apply_mailbox"]({"propagation": True, "hub_propagation": "ee" * 16})
 chk("the hub never makes itself its own mailbox", ("hub", "ee" * 16) not in calls and mb3["mailbox"]["hub"] is None)
+
+# A reply waits on the hub when direct delivery fails (spec §6.1): the bridge's replies are DIRECT first, and a
+# failed-message callback sends a copy PROPAGATED to the hub's mailbox. LXMF 1.1.1 has no such fallback of its own.
+# Alerts (/send), hello and the answers to hello stay DIRECT only: an alert that arrives hours late is wrong.
+dblock = lift("def deliver(", "\n\ndef interfaces()")
+DIRECT, PROPAGATED = 2, 3
+sent = []
+class FakeMsg:
+    DIRECT, PROPAGATED = DIRECT, PROPAGATED
+    def __init__(self, dest, source, content, title="", desired_method=None):
+        self.content, self.title, self.desired_method, self.failed_callback = content, title, desired_method, None
+    def register_failed_callback(self, cb): self.failed_callback = cb
+heard_ident = [object()]
+def deliver_ns():
+    mailbox = {"on": False, "hub": bytes.fromhex("ab" * 16)}
+    ns = {"time": time, "log": logging.getLogger("t"), "NODE": "n", "me": fake(hash=b"me"), "mailbox": mailbox,
+          "router": fake(handle_outbound=staticmethod(sent.append)), "LXMF": fake(LXMessage=FakeMsg),
+          "RNS": fake(Transport=fake(has_path=staticmethod(lambda h: True), request_path=staticmethod(lambda h: None)),
+                      Identity=fake(recall=staticmethod(lambda h: heard_ident[0])),
+                      Destination=fake(OUT=1, SINGLE=1, __call__=None))}
+    ns["RNS"].Destination = lambda *a: "dest"; ns["RNS"].Destination.OUT = ns["RNS"].Destination.SINGLE = 1
+    exec(compile(dblock, "bridge-deliver", "exec"), ns)  # noqa: S102
+    return ns
+dn = deliver_ns()
+dn["deliver"]("aa" * 16, "x", hold=True)
+chk("a held message is sent DIRECT first", sent[-1].desired_method == DIRECT)
+first = sent[-1]; first.failed_callback(first)
+chk("and when it fails, a copy goes to the hub", sent[-1] is not first and sent[-1].desired_method == PROPAGATED and sent[-1].content == "x")
+chk("the copy has no callback of its own (no loop)", sent[-1].failed_callback is None)
+dn["mailbox"]["hub"] = None
+dn["deliver"]("aa" * 16, "y", hold=True); n = len(sent); sent[-1].failed_callback(sent[-1])
+chk("with no hub known, a failed message is only logged", len(sent) == n)
+dn["deliver"]("aa" * 16, "alert", hold=False)
+chk("an alert carries no fallback", sent[-1].failed_callback is None)
+heard_ident[0] = None
+n = len(sent)
+chk("a reply to someone never heard sends nothing", dn["deliver"]("bb" * 16, "z", hold=True) is False and len(sent) == n)
+heard_ident[0] = object()
+dn["deliver"]("cc" * 16, "w")
+chk("and a message sent without hold has no fallback either", sent[-1].failed_callback is None)
+chk("replies hold by default, and hello's answers do not",
+    "hold: bool = True" in src[src.index("def reply("):src.index("\n\n\ndef interfaces")]
+    and src.count("hold=False") >= 3)
 
 print("peers survive a restart, presence listens, the hub shows, the inbox keeps hellos, and only the node's own people act" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)
