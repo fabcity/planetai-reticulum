@@ -194,6 +194,33 @@ def apply_mailbox(p: dict) -> None:
             log.info("mailbox: the hub's mailbox is %s", h[:8])
 
 
+COLLECT_S = 900
+
+
+def collect_mail() -> bool:
+    """Ask the hub for whatever waited for this node. The hub itself has nobody to ask. True when it asked."""
+    if mailbox["hub"] is None or mailbox["on"]:
+        return False
+    if not RNS.Transport.has_path(mailbox["hub"]):
+        RNS.Transport.request_path(mailbox["hub"])
+        for _ in range(30):
+            if RNS.Transport.has_path(mailbox["hub"]):
+                break
+            time.sleep(0.5)
+    router.request_messages_from_propagation_node(identity)  # what arrives goes through on_message, like any message
+    return True
+
+
+def mailbox_loop() -> None:
+    time.sleep(120)                                         # let the hub's announce and the first /presence answer in
+    while True:
+        try:
+            collect_mail()
+        except Exception as e:                              # noqa: BLE001 — a hub that is down is asked again in fifteen minutes
+            log.warning("mailbox: could not ask the hub (%s)", e)
+        time.sleep(COLLECT_S)
+
+
 said = None   # the body last announced
 
 
@@ -558,6 +585,7 @@ def announce_loop():
 
 
 threading.Thread(target=announce_loop, daemon=True).start()
+threading.Thread(target=mailbox_loop, daemon=True).start()
 log.info("bridge up: http :4243, announcing every %ss, %d alert destination(s), presence at %s",
          ANNOUNCE_S, len(DESTS), RNS.prettyhexrep(PRESENCE.hash))
 ThreadingHTTPServer(("0.0.0.0", 4243), H).serve_forever()     # threads: POST /hello waits a minute, /health must not

@@ -416,10 +416,14 @@ calls = []
 fake_router = fake(enable_propagation=staticmethod(lambda: calls.append("on")),
                    set_outbound_propagation_node=staticmethod(lambda h: calls.append(("hub", h.hex()))),
                    set_message_storage_limit=staticmethod(lambda megabytes: calls.append(("cap", megabytes))),
+                   request_messages_from_propagation_node=staticmethod(lambda ident: asked.append(ident)),
                    propagation_destination=fake(hash=bytes.fromhex("ee" * 16)))
+asked, paths, have_path = [], [], [True]
 def mailbox_ns(transport):
     ns = {"re": re, "time": time, "threading": threading, "log": logging.getLogger("t"), "router": fake_router,
-          "RNS": fake(Reticulum=fake(transport_enabled=staticmethod(lambda: transport)))}
+          "identity": "me", "RNS": fake(Reticulum=fake(transport_enabled=staticmethod(lambda: transport)),
+                                        Transport=fake(has_path=staticmethod(lambda h: have_path[0]),
+                                                       request_path=staticmethod(paths.append)))}
     exec(compile(mb_block, "bridge-mailbox", "exec"), ns)  # noqa: S102
     return ns
 mb = mailbox_ns(transport=True)
@@ -442,6 +446,37 @@ chk("a malformed address is ignored and the last good one kept", len(calls) == 1
 mb3 = mailbox_ns(transport=True); calls.clear()
 mb3["apply_mailbox"]({"propagation": True, "hub_propagation": "ee" * 16})
 chk("the hub never makes itself its own mailbox", ("hub", "ee" * 16) not in calls and mb3["mailbox"]["hub"] is None)
+
+# Every node collects what waited for it at the hub, every 15 minutes, and a node that was offline picks it up on its
+# next round. Messages arrive through the usual delivery callback, so on_message handles them unchanged.
+mb4 = mailbox_ns(transport=False)
+mb4["mailbox"].update(hub=None)
+chk("no hub known: nothing asked", mb4["collect_mail"]() is False and asked == [])
+mb4["mailbox"].update(hub=bytes.fromhex("ab" * 16))
+chk("with a hub: asks it for this node's mail", mb4["collect_mail"]() is True and asked == ["me"])
+mb4["mailbox"].update(on=True); asked.clear()
+chk("the hub itself never asks", mb4["collect_mail"]() is False and asked == [])
+mb4["mailbox"].update(on=False); have_path[0] = False; paths.clear(); asked.clear()
+mb4["time"] = fake(sleep=staticmethod(lambda s: None), time=time.time)
+chk("it asks for a path to the hub first when it has none", mb4["collect_mail"]() is True and paths == [bytes.fromhex("ab" * 16)] and asked == ["me"])
+have_path[0] = True
+sleeps = []
+class Quit(BaseException): pass
+def nap(s):
+    sleeps.append(s)
+    if len(sleeps) >= 4: raise Quit
+mb4["time"] = fake(sleep=staticmethod(nap))
+boom = [True]
+def collect():
+    if boom[0]:
+        boom[0] = False; raise OSError("hub unreachable")
+    return True
+mb4["collect_mail"] = collect
+try:
+    mb4["mailbox_loop"]()
+except Quit:
+    pass
+chk("the loop waits two minutes, then every fifteen, and survives a failed ask", sleeps == [120, 900, 900, 900])
 
 # A reply waits on the hub when direct delivery fails (spec §6.1): the bridge's replies are DIRECT first, and a
 # failed-message callback sends a copy PROPAGATED to the hub's mailbox. LXMF 1.1.1 has no such fallback of its own.
