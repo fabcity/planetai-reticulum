@@ -69,7 +69,9 @@ if not os.path.exists(id_path):
     identity.to_file(id_path)
 # propagation_cost is the stamp a sender pays to leave a message with this node when it keeps mail for others (the hub);
 # 13 is LXMF's floor, so a small board can still afford one. It does nothing on a node that keeps none.
-router = LXMF.LXMRouter(identity=identity, storagepath=DATA, propagation_cost=13)
+# autopeer off: the hub keeps mail for the nodes and phones that use it. It does not pair up with every other mailbox it
+# happens to hear and swap stored messages with it.
+router = LXMF.LXMRouter(identity=identity, storagepath=DATA, propagation_cost=13, autopeer=False)
 me = router.register_delivery_identity(identity, display_name=f"planetai {NODE}")
 log.info("LXMF address for %s: %s", NODE, RNS.prettyhexrep(me.hash))
 with open(os.path.join(DATA, "address"), "w") as f:
@@ -237,7 +239,10 @@ def announce_presence(changed_only: bool = False) -> bool:
     except Exception as e:                                  # noqa: BLE001
         log.debug("presence: the node did not answer (%s)", e)
         return False
-    apply_mailbox(p)                                        # first: the mailbox does not depend on presence being on
+    try:
+        apply_mailbox(p)                                    # first: the mailbox does not depend on presence being on
+    except Exception as e:                                  # noqa: BLE001 — a mailbox that fails must not silence presence
+        log.warning("mailbox: could not apply what the node said (%s)", e)
     if not p.get("enabled"):
         PRESENCE.set_default_app_data(None)                 # turned off: a node asking for our path gets no body either
         announcing, said = False, None
@@ -408,7 +413,8 @@ def on_message(message):
         log.info("answer from %s refused: not an address this node sends alerts to", src)
         if who not in told:
             told.add(who)
-            reply(message.source_hash, "this node takes act only from the addresses it sends alerts to")
+            # hold=False: anyone can make a stranger's identity, and a refusal nobody will collect is not worth a stamp
+            reply(message.source_hash, "this node takes act only from the addresses it sends alerts to", hold=False)
         return
     word = " ".join(m.group(1).lower().replace("'", "").split())
     stage, event, n = STAGE[word], bool(m.group(2)), int(m.group(3))
@@ -468,11 +474,15 @@ def deliver(dest_hex: str, text: str, title: str = "", hold: bool = False) -> bo
     msg = LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.DIRECT)
     if hold:
         def to_hub(failed):
-            # the destination only, never the text: this bridge does not log what people read
-            if mailbox["hub"] is None:
-                log.info("to %s: not delivered, and no hub mailbox known", dest_hex[:8]); return
-            log.info("to %s: not delivered, left on the hub", dest_hex[:8])
-            router.handle_outbound(LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.PROPAGATED))
+            # the destination only, never the text: this bridge does not log what people read. This runs on LXMF's own
+            # thread, so nothing may escape it.
+            try:
+                if mailbox["hub"] is None:
+                    log.info("to %s: not delivered, and no hub mailbox known", dest_hex[:8]); return
+                log.info("to %s: not delivered, sending a copy to the hub", dest_hex[:8])
+                router.handle_outbound(LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.PROPAGATED))
+            except Exception as e:                          # noqa: BLE001
+                log.warning("to %s: could not leave it on the hub (%s)", dest_hex[:8], e)
         msg.register_failed_callback(to_hub)
     router.handle_outbound(msg)
     return True

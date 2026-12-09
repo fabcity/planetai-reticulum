@@ -101,7 +101,7 @@ loop_block = lift("said = None", "\n\n" + WHO) + "\n\n" + lift("def announce_loo
 
 class Stop(BaseException): pass
 fake = lambda **kw: type("F", (), kw)
-def run_loop(answers):
+def run_loop(answers, mailbox_raises=False):
     """The real announce_presence and announce_loop for half an hour, against a node that answers GET /presence with
     the body of the last (second, body) in answers whose second has come (None: not up yet). Returns the namespace,
     every announce as (seconds since start, body), and every body a path answer was set to carry (None: nothing)."""
@@ -120,7 +120,8 @@ def run_loop(answers):
           "applied": [], "router": fake(announce=staticmethod(lambda h: None)), "me": fake(hash=b"x"),
           "PRESENCE": fake(announce=staticmethod(lambda app_data: said.append((clock[0], json.loads(app_data)))),
                            set_default_app_data=staticmethod(lambda d: defaults.append(d and json.loads(d))))}
-    ns["apply_mailbox"] = ns["applied"].append                # the mailbox has its own tests below
+    def _boom(p): raise OSError("the store is not writable")
+    ns["apply_mailbox"] = _boom if mailbox_raises else ns["applied"].append   # the mailbox has its own tests below
     exec(compile(loop_block, "bridge-announce", "exec"), ns)  # noqa: S102
     try:
         ns["announce_loop"]()
@@ -224,7 +225,7 @@ for to, want in (({"to": [" AB12 ", "cd 34", ""]}, ["ab12", "cd34"]), ({}, ["env
 # The real who-may-act block and on_message run here, with the node, the replies and RNS faked.
 assert WHO in src, "reticulum_bridge.py has no who-may-act section: any sender on a hub can close this node's alerts"
 act_block = src[src.index("ACT = re.compile"):].split("\n", 1)[0] + "\n\n" + lift(WHO, "\n\nrouter.register_delivery_callback")
-posts, replies = [], []
+posts, replies, holds = [], [], []
 class Resp:
     status_code, body = 200, {}
     def json(self): return self.body
@@ -235,7 +236,7 @@ def bridge(dests):
     """A fresh container: the who-may-act block exec'd against DATA = d, as a restart would load it."""
     ns = {"os": os, "re": re, "json": json, "time": time, "threading": threading, "DATA": d, "DESTS": dests,
           "log": logging.getLogger("t"), "API": "http://app",
-          "httpx": fake_httpx, "RNS": fake_rns, "reply": lambda h, text, hold=True: replies.append((h.hex(), text))}
+          "httpx": fake_httpx, "RNS": fake_rns, "reply": lambda h, text, hold=True: (replies.append((h.hex(), text)), holds.append(hold))}
     exec(compile(act_block, "bridge-act", "exec"), ns)     # noqa: S102
     return ns
 msg = lambda who, text, signed=True: fake(content=text.encode(), source_hash=bytes.fromhex(who),
@@ -246,6 +247,8 @@ ns["on_message"](msg("aa11", "act 3 closed the windows"))
 chk("an act from an alert address is recorded", [p["alert_id"] for p in posts] == [3])
 ns["on_message"](msg("bb22", "act 4"))
 chk("an act from a stranger records nothing", len(posts) == 1)
+chk("and what a stranger is told does not wait on the hub: nobody collects it, and each identity would cost a stamp",
+    holds[-1] is False)
 chk("and the stranger is told why, once", len(replies) == 2 and replies[-1][0] == "bb22" and "only from" in replies[-1][1])
 ns["on_message"](msg("bb22", "act 5"))
 chk("a stranger who keeps trying is not answered again", len(posts) == 1 and len(replies) == 2)
@@ -536,6 +539,19 @@ chk("/health on a hub says what its mailbox holds",
     health(True, None) == {"on": True, "address": "ee" * 16, "hub": None, "messages": 2, "bytes": 100, "peers": 0})
 chk("and on a node, which hub it uses",
     health(False, bytes.fromhex("ab" * 16)) == {"on": False, "address": None, "hub": "ab" * 16, "messages": 0, "bytes": 0, "peers": 0})
+
+# Review of the whole branch (9 Dec): a mailbox that raises must not silence presence; a failed callback that raises must
+# not reach LXMF's job thread; the hub does not peer with other mailboxes it hears.
+ns, said, defaults = run_loop([(0, ME)], mailbox_raises=True)
+chk("a mailbox that raises does not stop presence from going out", len(said) == 1 and ns["announcing"] is True)
+dn = deliver_ns()
+dn["deliver"]("aa" * 16, "x", hold=True)
+dn["router"].handle_outbound = staticmethod(lambda m: (_ for _ in ()).throw(RuntimeError("no stamp cost known")))
+try:
+    sent[-1].failed_callback(sent[-1]); chk("a copy to the hub that raises is logged, not thrown into LXMF", True)
+except Exception as e:                                      # noqa: BLE001
+    chk(f"a copy to the hub that raises is logged, not thrown into LXMF (raised {type(e).__name__})", False)
+chk("the hub keeps no mail for other mailboxes it hears", "autopeer=False" in src)
 
 print("peers survive a restart, presence listens, the hub shows, the inbox keeps hellos, and only the node's own people act" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)
