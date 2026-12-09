@@ -117,9 +117,10 @@ def run_loop(answers):
             raise Stop
     ns = {"httpx": fake(get=staticmethod(get)), "time": fake(sleep=staticmethod(sleep)), "json": json,
           "API": "http://app", "ANNOUNCE_S": 1800, "announcing": False, "log": logging.getLogger("t"),
-          "router": fake(announce=staticmethod(lambda h: None)), "me": fake(hash=b"x"),
+          "applied": [], "router": fake(announce=staticmethod(lambda h: None)), "me": fake(hash=b"x"),
           "PRESENCE": fake(announce=staticmethod(lambda app_data: said.append((clock[0], json.loads(app_data)))),
                            set_default_app_data=staticmethod(lambda d: defaults.append(d and json.loads(d))))}
+    ns["apply_mailbox"] = ns["applied"].append                # the mailbox has its own tests below
     exec(compile(loop_block, "bridge-announce", "exec"), ns)  # noqa: S102
     try:
         ns["announce_loop"]()
@@ -400,6 +401,47 @@ code, got = handler(hb2, "POST", "/hello", {"inbox": "1b4f", "entry": entry})
 chk("an unsigned answer does not end the wait", got == {"sent": True, "answer": None})
 code, got = handler(hb2, "POST", "/hello", {"inbox": "1b4f", "entry": dict(entry, readings=[1])})
 chk("and an entry planetai hello would not write is not sent", code == 400)
+
+# The hub's mailbox (planetai-design spec §6.1). The node's /presence answer says whether this node keeps mail for
+# others (`propagation`, only a hub) and where the hub's mailbox is (`hub_propagation`); the bridge has no variable
+# for either, so apply_mailbox reads them from the same answer that decides presence. The real section runs here with
+# the router and RNS faked.
+ns, said, defaults = run_loop([(0, OFF)])
+chk("the mailbox hears the node's answer even when presence is off", ns["applied"][:1] == [OFF])
+chk("and the hub's stamp cost is LXMF's floor", "propagation_cost=13" in src)
+MB = "# ---------------------------------------------------------------- mailbox"
+assert MB in src, "reticulum_bridge.py has no mailbox section"
+mb_block = lift(MB, "\n\nsaid = None")
+calls = []
+fake_router = fake(enable_propagation=staticmethod(lambda: calls.append("on")),
+                   set_outbound_propagation_node=staticmethod(lambda h: calls.append(("hub", h.hex()))),
+                   set_message_storage_limit=staticmethod(lambda megabytes: calls.append(("cap", megabytes))),
+                   propagation_destination=fake(hash=bytes.fromhex("ee" * 16)))
+def mailbox_ns(transport):
+    ns = {"re": re, "time": time, "threading": threading, "log": logging.getLogger("t"), "router": fake_router,
+          "RNS": fake(Reticulum=fake(transport_enabled=staticmethod(lambda: transport)))}
+    exec(compile(mb_block, "bridge-mailbox", "exec"), ns)  # noqa: S102
+    return ns
+mb = mailbox_ns(transport=True)
+mb["apply_mailbox"]({"propagation": True})
+chk("a hub told to keep mail turns propagation on, with the 512 MB cap", calls[:2] == [("cap", 512), "on"] and mb["mailbox"]["on"])
+mb["apply_mailbox"]({"propagation": True})
+chk("and only once", calls.count("on") == 1)
+mb["apply_mailbox"]({"propagation": False})
+chk("turning it off waits for a restart: the store is not dropped", calls.count("on") == 1 and mb["mailbox"]["on"])
+mb2 = mailbox_ns(transport=False); calls.clear()
+mb2["apply_mailbox"]({"propagation": True})
+chk("a node that is not a hub never keeps others' mail", calls == [] and not mb2["mailbox"]["on"])
+mb2["apply_mailbox"]({"hub_propagation": "AB" * 16})
+chk("it takes the hub's mailbox address, any case", calls == [("hub", "ab" * 16)])
+mb2["apply_mailbox"]({"hub_propagation": "ab" * 16})
+chk("and does not set it again when unchanged", len(calls) == 1)
+for bad in ("xyz", "ab" * 15, " " * 32, None, 42):
+    mb2["apply_mailbox"]({"hub_propagation": bad})
+chk("a malformed address is ignored and the last good one kept", len(calls) == 1 and mb2["mailbox"]["hub"].hex() == "ab" * 16)
+mb3 = mailbox_ns(transport=True); calls.clear()
+mb3["apply_mailbox"]({"propagation": True, "hub_propagation": "ee" * 16})
+chk("the hub never makes itself its own mailbox", ("hub", "ee" * 16) not in calls and mb3["mailbox"]["hub"] is None)
 
 print("peers survive a restart, presence listens, the hub shows, the inbox keeps hellos, and only the node's own people act" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)

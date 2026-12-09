@@ -64,7 +64,9 @@ id_path = os.path.join(DATA, "identity")
 identity = RNS.Identity.from_file(id_path) if os.path.exists(id_path) else RNS.Identity()
 if not os.path.exists(id_path):
     identity.to_file(id_path)
-router = LXMF.LXMRouter(identity=identity, storagepath=DATA)
+# propagation_cost is the stamp a sender pays to leave a message with this node when it keeps mail for others (the hub);
+# 13 is LXMF's floor, so a small board can still afford one. It does nothing on a node that keeps none.
+router = LXMF.LXMRouter(identity=identity, storagepath=DATA, propagation_cost=13)
 me = router.register_delivery_identity(identity, display_name=f"planetai {NODE}")
 log.info("LXMF address for %s: %s", NODE, RNS.prettyhexrep(me.hash))
 with open(os.path.join(DATA, "address"), "w") as f:
@@ -158,6 +160,40 @@ class PresenceHandler:
 RNS.Transport.register_announce_handler(PresenceHandler())
 
 
+# ---------------------------------------------------------------- mailbox: a hub keeps mail for whoever is offline
+#
+# Reticulum carries what people read, so a message for a node or a phone that is switched off waits at the hub and is
+# handed over when it comes back. LXMF encrypts a message to its recipient: the hub stores what it cannot open. The
+# bridge has no variable for either fact below, so the node says them in the answer to GET /presence, which it asks
+# every minute: `propagation` (this node keeps mail for others, a hub only) and `hub_propagation` (the hub's mailbox
+# address, from the registry). Turning the mailbox off takes effect at the next restart, because dropping a store on a
+# setting flip would lose people's messages.
+MAILBOX_MB = 512
+mailbox = {"on": False, "hub": None}
+_off_said = False
+
+
+def apply_mailbox(p: dict) -> None:
+    """Act on what /presence said about the mailbox. Runs whether presence is on or not."""
+    global _off_said
+    want = p.get("propagation")
+    if want is True and RNS.Reticulum.transport_enabled() and not mailbox["on"]:
+        router.set_message_storage_limit(megabytes=MAILBOX_MB)
+        router.enable_propagation()
+        mailbox["on"] = True
+        log.info("mailbox on: keeping mail for nodes that are offline, up to %d MB", MAILBOX_MB)
+    elif want is False and mailbox["on"] and not _off_said:
+        _off_said = True
+        log.info("mailbox stays on until the bridge restarts")
+    h = p.get("hub_propagation")
+    if isinstance(h, str):
+        h = "".join(h.split()).lower()                      # whitespace out, as for any address this bridge takes
+        if re.fullmatch(r"[0-9a-f]{32}", h) and h != router.propagation_destination.hash.hex() and bytes.fromhex(h) != mailbox["hub"]:
+            router.set_outbound_propagation_node(bytes.fromhex(h))
+            mailbox["hub"] = bytes.fromhex(h)
+            log.info("mailbox: the hub's mailbox is %s", h[:8])
+
+
 said = None   # the body last announced
 
 
@@ -171,6 +207,7 @@ def announce_presence(changed_only: bool = False) -> bool:
     except Exception as e:                                  # noqa: BLE001
         log.debug("presence: the node did not answer (%s)", e)
         return False
+    apply_mailbox(p)                                        # first: the mailbox does not depend on presence being on
     if not p.get("enabled"):
         PRESENCE.set_default_app_data(None)                 # turned off: a node asking for our path gets no body either
         announcing, said = False, None
