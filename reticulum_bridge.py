@@ -13,6 +13,9 @@ What it gives the node:
     node's language, and `act 45` still works. Words after the number are the note. Only from an address the node
     sends its alerts to: anyone else gets one reply saying so, and nothing is written
   · an outbox: POST /send {"text": ...} delivers the text to every LXMF destination in RETICULUM_ALERT_DESTINATIONS
+  · a mailbox: on a hub whose node says so, messages for nodes and phones that are offline wait here until they connect
+    again (encrypted to the reader, so the hub cannot open them, up to 512 MB); every node sends its replies to the hub
+    when it cannot reach the reader, and collects what waited for it every 15 minutes. Alerts never wait there
   · hello: on the programme's inbox, a message `hello <entry as JSON>` asking to be listed is kept for a person to read
     (GET /inbox); on any node, POST /hello sends this node's entry to the inbox and returns what the inbox answered
 
@@ -64,7 +67,11 @@ id_path = os.path.join(DATA, "identity")
 identity = RNS.Identity.from_file(id_path) if os.path.exists(id_path) else RNS.Identity()
 if not os.path.exists(id_path):
     identity.to_file(id_path)
-router = LXMF.LXMRouter(identity=identity, storagepath=DATA)
+# propagation_cost is the stamp a sender pays to leave a message with this node when it keeps mail for others (the hub);
+# 13 is LXMF's floor, so a small board can still afford one. It does nothing on a node that keeps none.
+# autopeer off: the hub keeps mail for the nodes and phones that use it. It does not pair up with every other mailbox it
+# happens to hear and swap stored messages with it.
+router = LXMF.LXMRouter(identity=identity, storagepath=DATA, propagation_cost=13, autopeer=False)
 me = router.register_delivery_identity(identity, display_name=f"planetai {NODE}")
 log.info("LXMF address for %s: %s", NODE, RNS.prettyhexrep(me.hash))
 with open(os.path.join(DATA, "address"), "w") as f:
@@ -158,6 +165,67 @@ class PresenceHandler:
 RNS.Transport.register_announce_handler(PresenceHandler())
 
 
+# ---------------------------------------------------------------- mailbox: a hub keeps mail for whoever is offline
+#
+# Reticulum carries what people read, so a message for a node or a phone that is switched off waits at the hub and is
+# handed over when it comes back. LXMF encrypts a message to its recipient: the hub stores what it cannot open. The
+# bridge has no variable for either fact below, so the node says them in the answer to GET /presence, which it asks
+# every minute: `propagation` (this node keeps mail for others, a hub only) and `hub_propagation` (the hub's mailbox
+# address, from the registry). Turning the mailbox off takes effect at the next restart, because dropping a store on a
+# setting flip would lose people's messages.
+MAILBOX_MB = 512
+mailbox = {"on": False, "hub": None}
+_off_said = False
+
+
+def apply_mailbox(p: dict) -> None:
+    """Act on what /presence said about the mailbox. Runs whether presence is on or not."""
+    global _off_said
+    want = p.get("propagation")
+    if want is True and RNS.Reticulum.transport_enabled() and not mailbox["on"]:
+        router.set_message_storage_limit(megabytes=MAILBOX_MB)
+        router.enable_propagation()
+        mailbox["on"] = True
+        log.info("mailbox on: keeping mail for nodes that are offline, up to %d MB", MAILBOX_MB)
+    elif want is False and mailbox["on"] and not _off_said:
+        _off_said = True
+        log.info("mailbox stays on until the bridge restarts")
+    h = p.get("hub_propagation")
+    if isinstance(h, str):
+        h = "".join(h.split()).lower()                      # whitespace out, as for any address this bridge takes
+        if re.fullmatch(r"[0-9a-f]{32}", h) and h != router.propagation_destination.hash.hex() and bytes.fromhex(h) != mailbox["hub"]:
+            router.set_outbound_propagation_node(bytes.fromhex(h))
+            mailbox["hub"] = bytes.fromhex(h)
+            log.info("mailbox: the hub's mailbox is %s", h[:8])
+
+
+COLLECT_S = 900
+
+
+def collect_mail() -> bool:
+    """Ask the hub for whatever waited for this node. The hub itself has nobody to ask. True when it asked."""
+    if mailbox["hub"] is None or mailbox["on"]:
+        return False
+    if not RNS.Transport.has_path(mailbox["hub"]):
+        RNS.Transport.request_path(mailbox["hub"])
+        for _ in range(30):
+            if RNS.Transport.has_path(mailbox["hub"]):
+                break
+            time.sleep(0.5)
+    router.request_messages_from_propagation_node(identity)  # what arrives goes through on_message, like any message
+    return True
+
+
+def mailbox_loop() -> None:
+    time.sleep(120)                                         # let the hub's announce and the first /presence answer in
+    while True:
+        try:
+            collect_mail()
+        except Exception as e:                              # noqa: BLE001 — a hub that is down is asked again in fifteen minutes
+            log.warning("mailbox: could not ask the hub (%s)", e)
+        time.sleep(COLLECT_S)
+
+
 said = None   # the body last announced
 
 
@@ -171,6 +239,10 @@ def announce_presence(changed_only: bool = False) -> bool:
     except Exception as e:                                  # noqa: BLE001
         log.debug("presence: the node did not answer (%s)", e)
         return False
+    try:
+        apply_mailbox(p)                                    # first: the mailbox does not depend on presence being on
+    except Exception as e:                                  # noqa: BLE001 — a mailbox that fails must not silence presence
+        log.warning("mailbox: could not apply what the node said (%s)", e)
     if not p.get("enabled"):
         PRESENCE.set_default_app_data(None)                 # turned off: a node asking for our path gets no body either
         announcing, said = False, None
@@ -302,7 +374,7 @@ def take_hello(message, who: str, raw: str) -> None:
         log.info("hello from %s not kept: not an entry planetai hello writes", src)
         if ("hello", who) not in told:
             told.add(("hello", who))
-            reply(message.source_hash, "not kept: hello takes the entry planetai hello writes, and nothing else")
+            reply(message.source_hash, "not kept: hello takes the entry planetai hello writes, and nothing else", hold=False)
         return
     with inbox_lock:                                        # the file first: "received" only for what a restart keeps
         rows = dict(inbox, **{who: {"from": who, "at": int(time.time()), "entry": e}})
@@ -313,10 +385,10 @@ def take_hello(message, who: str, raw: str) -> None:
             inbox.clear()
             inbox.update(rows)
     if not saved:
-        reply(message.source_hash, "not kept: the inbox could not save it. Send it again later")
+        reply(message.source_hash, "not kept: the inbox could not save it. Send it again later", hold=False)
         return
     log.info("hello from %s kept: %s", src, e["name"])
-    reply(message.source_hash, "received: a person reads it before it is listed")
+    reply(message.source_hash, "received: a person reads it before it is listed", hold=False)
 
 
 def on_message(message):
@@ -341,7 +413,8 @@ def on_message(message):
         log.info("answer from %s refused: not an address this node sends alerts to", src)
         if who not in told:
             told.add(who)
-            reply(message.source_hash, "this node takes act only from the addresses it sends alerts to")
+            # hold=False: anyone can make a stranger's identity, and a refusal nobody will collect is not worth a stamp
+            reply(message.source_hash, "this node takes act only from the addresses it sends alerts to", hold=False)
         return
     word = " ".join(m.group(1).lower().replace("'", "").split())
     stage, event, n = STAGE[word], bool(m.group(2)), int(m.group(3))
@@ -379,7 +452,10 @@ def on_message(message):
 router.register_delivery_callback(on_message)
 
 
-def deliver(dest_hex: str, text: str, title: str = "") -> bool:
+def deliver(dest_hex: str, text: str, title: str = "", hold: bool = False) -> bool:
+    """Send DIRECT. With hold, a message that cannot be delivered goes to the hub's mailbox instead, to wait there until
+    its reader comes back. Only the bridge's replies hold: an alert that arrives hours late is wrong, and a hello is
+    answered while its sender waits."""
     try:
         dest_hash = bytes.fromhex(dest_hex)
     except ValueError:
@@ -394,13 +470,26 @@ def deliver(dest_hex: str, text: str, title: str = "") -> bool:
     if ident is None:
         log.warning("no path to %s yet; is that client announced and reachable?", dest_hex[:8]); return False
     dest = RNS.Destination(ident, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery")
-    msg = LXMF.LXMessage(dest, me, text, title=title or f"planetai {NODE}", desired_method=LXMF.LXMessage.DIRECT)
+    title = title or f"planetai {NODE}"
+    msg = LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.DIRECT)
+    if hold:
+        def to_hub(failed):
+            # the destination only, never the text: this bridge does not log what people read. This runs on LXMF's own
+            # thread, so nothing may escape it.
+            try:
+                if mailbox["hub"] is None:
+                    log.info("to %s: not delivered, and no hub mailbox known", dest_hex[:8]); return
+                log.info("to %s: not delivered, sending a copy to the hub", dest_hex[:8])
+                router.handle_outbound(LXMF.LXMessage(dest, me, text, title=title, desired_method=LXMF.LXMessage.PROPAGATED))
+            except Exception as e:                          # noqa: BLE001
+                log.warning("to %s: could not leave it on the hub (%s)", dest_hex[:8], e)
+        msg.register_failed_callback(to_hub)
     router.handle_outbound(msg)
     return True
 
 
-def reply(source_hash: bytes, text: str) -> None:
-    deliver(RNS.hexrep(source_hash, delimit=False), text)
+def reply(source_hash: bytes, text: str, hold: bool = True) -> None:
+    deliver(RNS.hexrep(source_hash, delimit=False), text, hold=hold)
 
 
 def interfaces() -> list:
@@ -413,6 +502,17 @@ def interfaces() -> list:
             for i in RNS.Transport.interfaces if getattr(i, "parent_interface", None) is None]
 
 
+def mailbox_health() -> dict:
+    """What /health says about the mailbox: on a hub its address and what it keeps (counts only, never a message), on any
+    node the hub it sends to."""
+    on = mailbox["on"]
+    return {"on": on, "address": router.propagation_destination.hash.hex() if on else None,
+            "hub": mailbox["hub"].hex() if mailbox["hub"] else None,
+            "messages": len(router.propagation_entries) if on else 0,
+            "bytes": (router.message_storage_size() or 0) if on else 0,
+            "peers": len(router.peers) if on else 0}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _json(self, code, obj):
@@ -423,7 +523,8 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "address": RNS.hexrep(me.hash, delimit=False),
                              "destinations": len(DESTS), "announcing": announcing,
                              "presence": RNS.hexrep(PRESENCE.hash, delimit=False),
-                             "transport": RNS.Reticulum.transport_enabled(), "interfaces": interfaces()})
+                             "transport": RNS.Reticulum.transport_enabled(), "interfaces": interfaces(),
+                             "mailbox": mailbox_health()})
         elif self.path == "/inbox":
             with inbox_lock:
                 rows = sorted(inbox.values(), key=lambda r: -r["at"])
@@ -509,6 +610,7 @@ def announce_loop():
 
 
 threading.Thread(target=announce_loop, daemon=True).start()
+threading.Thread(target=mailbox_loop, daemon=True).start()
 log.info("bridge up: http :4243, announcing every %ss, %d alert destination(s), presence at %s",
          ANNOUNCE_S, len(DESTS), RNS.prettyhexrep(PRESENCE.hash))
 ThreadingHTTPServer(("0.0.0.0", 4243), H).serve_forever()     # threads: POST /hello waits a minute, /health must not

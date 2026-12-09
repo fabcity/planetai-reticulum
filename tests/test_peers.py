@@ -101,7 +101,7 @@ loop_block = lift("said = None", "\n\n" + WHO) + "\n\n" + lift("def announce_loo
 
 class Stop(BaseException): pass
 fake = lambda **kw: type("F", (), kw)
-def run_loop(answers):
+def run_loop(answers, mailbox_raises=False):
     """The real announce_presence and announce_loop for half an hour, against a node that answers GET /presence with
     the body of the last (second, body) in answers whose second has come (None: not up yet). Returns the namespace,
     every announce as (seconds since start, body), and every body a path answer was set to carry (None: nothing)."""
@@ -117,9 +117,11 @@ def run_loop(answers):
             raise Stop
     ns = {"httpx": fake(get=staticmethod(get)), "time": fake(sleep=staticmethod(sleep)), "json": json,
           "API": "http://app", "ANNOUNCE_S": 1800, "announcing": False, "log": logging.getLogger("t"),
-          "router": fake(announce=staticmethod(lambda h: None)), "me": fake(hash=b"x"),
+          "applied": [], "router": fake(announce=staticmethod(lambda h: None)), "me": fake(hash=b"x"),
           "PRESENCE": fake(announce=staticmethod(lambda app_data: said.append((clock[0], json.loads(app_data)))),
                            set_default_app_data=staticmethod(lambda d: defaults.append(d and json.loads(d))))}
+    def _boom(p): raise OSError("the store is not writable")
+    ns["apply_mailbox"] = _boom if mailbox_raises else ns["applied"].append   # the mailbox has its own tests below
     exec(compile(loop_block, "bridge-announce", "exec"), ns)  # noqa: S102
     try:
         ns["announce_loop"]()
@@ -223,7 +225,7 @@ for to, want in (({"to": [" AB12 ", "cd 34", ""]}, ["ab12", "cd34"]), ({}, ["env
 # The real who-may-act block and on_message run here, with the node, the replies and RNS faked.
 assert WHO in src, "reticulum_bridge.py has no who-may-act section: any sender on a hub can close this node's alerts"
 act_block = src[src.index("ACT = re.compile"):].split("\n", 1)[0] + "\n\n" + lift(WHO, "\n\nrouter.register_delivery_callback")
-posts, replies = [], []
+posts, replies, holds = [], [], []
 class Resp:
     status_code, body = 200, {}
     def json(self): return self.body
@@ -234,7 +236,7 @@ def bridge(dests):
     """A fresh container: the who-may-act block exec'd against DATA = d, as a restart would load it."""
     ns = {"os": os, "re": re, "json": json, "time": time, "threading": threading, "DATA": d, "DESTS": dests,
           "log": logging.getLogger("t"), "API": "http://app",
-          "httpx": fake_httpx, "RNS": fake_rns, "reply": lambda h, text: replies.append((h.hex(), text))}
+          "httpx": fake_httpx, "RNS": fake_rns, "reply": lambda h, text, hold=True: (replies.append((h.hex(), text)), holds.append(hold))}
     exec(compile(act_block, "bridge-act", "exec"), ns)     # noqa: S102
     return ns
 msg = lambda who, text, signed=True: fake(content=text.encode(), source_hash=bytes.fromhex(who),
@@ -245,6 +247,8 @@ ns["on_message"](msg("aa11", "act 3 closed the windows"))
 chk("an act from an alert address is recorded", [p["alert_id"] for p in posts] == [3])
 ns["on_message"](msg("bb22", "act 4"))
 chk("an act from a stranger records nothing", len(posts) == 1)
+chk("and what a stranger is told does not wait on the hub: nobody collects it, and each identity would cost a stamp",
+    holds[-1] is False)
 chk("and the stranger is told why, once", len(replies) == 2 and replies[-1][0] == "bb22" and "only from" in replies[-1][1])
 ns["on_message"](msg("bb22", "act 5"))
 chk("a stranger who keeps trying is not answered again", len(posts) == 1 and len(replies) == 2)
@@ -400,6 +404,154 @@ code, got = handler(hb2, "POST", "/hello", {"inbox": "1b4f", "entry": entry})
 chk("an unsigned answer does not end the wait", got == {"sent": True, "answer": None})
 code, got = handler(hb2, "POST", "/hello", {"inbox": "1b4f", "entry": dict(entry, readings=[1])})
 chk("and an entry planetai hello would not write is not sent", code == 400)
+
+# The hub's mailbox (planetai-design spec §6.1). The node's /presence answer says whether this node keeps mail for
+# others (`propagation`, only a hub) and where the hub's mailbox is (`hub_propagation`); the bridge has no variable
+# for either, so apply_mailbox reads them from the same answer that decides presence. The real section runs here with
+# the router and RNS faked.
+ns, said, defaults = run_loop([(0, OFF)])
+chk("the mailbox hears the node's answer even when presence is off", ns["applied"][:1] == [OFF])
+chk("and the hub's stamp cost is LXMF's floor", "propagation_cost=13" in src)
+MB = "# ---------------------------------------------------------------- mailbox"
+assert MB in src, "reticulum_bridge.py has no mailbox section"
+mb_block = lift(MB, "\n\nsaid = None")
+calls = []
+fake_router = fake(enable_propagation=staticmethod(lambda: calls.append("on")),
+                   set_outbound_propagation_node=staticmethod(lambda h: calls.append(("hub", h.hex()))),
+                   set_message_storage_limit=staticmethod(lambda megabytes: calls.append(("cap", megabytes))),
+                   request_messages_from_propagation_node=staticmethod(lambda ident: asked.append(ident)),
+                   propagation_destination=fake(hash=bytes.fromhex("ee" * 16)))
+asked, paths, have_path = [], [], [True]
+def mailbox_ns(transport):
+    ns = {"re": re, "time": time, "threading": threading, "log": logging.getLogger("t"), "router": fake_router,
+          "identity": "me", "RNS": fake(Reticulum=fake(transport_enabled=staticmethod(lambda: transport)),
+                                        Transport=fake(has_path=staticmethod(lambda h: have_path[0]),
+                                                       request_path=staticmethod(paths.append)))}
+    exec(compile(mb_block, "bridge-mailbox", "exec"), ns)  # noqa: S102
+    return ns
+mb = mailbox_ns(transport=True)
+mb["apply_mailbox"]({"propagation": True})
+chk("a hub told to keep mail turns propagation on, with the 512 MB cap", calls[:2] == [("cap", 512), "on"] and mb["mailbox"]["on"])
+mb["apply_mailbox"]({"propagation": True})
+chk("and only once", calls.count("on") == 1)
+mb["apply_mailbox"]({"propagation": False})
+chk("turning it off waits for a restart: the store is not dropped", calls.count("on") == 1 and mb["mailbox"]["on"])
+mb2 = mailbox_ns(transport=False); calls.clear()
+mb2["apply_mailbox"]({"propagation": True})
+chk("a node that is not a hub never keeps others' mail", calls == [] and not mb2["mailbox"]["on"])
+mb2["apply_mailbox"]({"hub_propagation": "AB" * 16})
+chk("it takes the hub's mailbox address, any case", calls == [("hub", "ab" * 16)])
+mb2["apply_mailbox"]({"hub_propagation": "ab" * 16})
+chk("and does not set it again when unchanged", len(calls) == 1)
+for bad in ("xyz", "ab" * 15, " " * 32, None, 42):
+    mb2["apply_mailbox"]({"hub_propagation": bad})
+chk("a malformed address is ignored and the last good one kept", len(calls) == 1 and mb2["mailbox"]["hub"].hex() == "ab" * 16)
+mb3 = mailbox_ns(transport=True); calls.clear()
+mb3["apply_mailbox"]({"propagation": True, "hub_propagation": "ee" * 16})
+chk("the hub never makes itself its own mailbox", ("hub", "ee" * 16) not in calls and mb3["mailbox"]["hub"] is None)
+
+# Every node collects what waited for it at the hub, every 15 minutes, and a node that was offline picks it up on its
+# next round. Messages arrive through the usual delivery callback, so on_message handles them unchanged.
+mb4 = mailbox_ns(transport=False)
+mb4["mailbox"].update(hub=None)
+chk("no hub known: nothing asked", mb4["collect_mail"]() is False and asked == [])
+mb4["mailbox"].update(hub=bytes.fromhex("ab" * 16))
+chk("with a hub: asks it for this node's mail", mb4["collect_mail"]() is True and asked == ["me"])
+mb4["mailbox"].update(on=True); asked.clear()
+chk("the hub itself never asks", mb4["collect_mail"]() is False and asked == [])
+mb4["mailbox"].update(on=False); have_path[0] = False; paths.clear(); asked.clear()
+mb4["time"] = fake(sleep=staticmethod(lambda s: None), time=time.time)
+chk("it asks for a path to the hub first when it has none", mb4["collect_mail"]() is True and paths == [bytes.fromhex("ab" * 16)] and asked == ["me"])
+have_path[0] = True
+sleeps = []
+class Quit(BaseException): pass
+def nap(s):
+    sleeps.append(s)
+    if len(sleeps) >= 4: raise Quit
+mb4["time"] = fake(sleep=staticmethod(nap))
+boom = [True]
+def collect():
+    if boom[0]:
+        boom[0] = False; raise OSError("hub unreachable")
+    return True
+mb4["collect_mail"] = collect
+try:
+    mb4["mailbox_loop"]()
+except Quit:
+    pass
+chk("the loop waits two minutes, then every fifteen, and survives a failed ask", sleeps == [120, 900, 900, 900])
+
+# A reply waits on the hub when direct delivery fails (spec §6.1): the bridge's replies are DIRECT first, and a
+# failed-message callback sends a copy PROPAGATED to the hub's mailbox. LXMF 1.1.1 has no such fallback of its own.
+# Alerts (/send), hello and the answers to hello stay DIRECT only: an alert that arrives hours late is wrong.
+dblock = lift("def deliver(", "\n\ndef interfaces()")
+DIRECT, PROPAGATED = 2, 3
+sent = []
+class FakeMsg:
+    DIRECT, PROPAGATED = DIRECT, PROPAGATED
+    def __init__(self, dest, source, content, title="", desired_method=None):
+        self.content, self.title, self.desired_method, self.failed_callback = content, title, desired_method, None
+    def register_failed_callback(self, cb): self.failed_callback = cb
+heard_ident = [object()]
+def deliver_ns():
+    mailbox = {"on": False, "hub": bytes.fromhex("ab" * 16)}
+    ns = {"time": time, "log": logging.getLogger("t"), "NODE": "n", "me": fake(hash=b"me"), "mailbox": mailbox,
+          "router": fake(handle_outbound=staticmethod(sent.append)), "LXMF": fake(LXMessage=FakeMsg),
+          "RNS": fake(Transport=fake(has_path=staticmethod(lambda h: True), request_path=staticmethod(lambda h: None)),
+                      Identity=fake(recall=staticmethod(lambda h: heard_ident[0])),
+                      Destination=fake(OUT=1, SINGLE=1, __call__=None))}
+    ns["RNS"].Destination = lambda *a: "dest"; ns["RNS"].Destination.OUT = ns["RNS"].Destination.SINGLE = 1
+    exec(compile(dblock, "bridge-deliver", "exec"), ns)  # noqa: S102
+    return ns
+dn = deliver_ns()
+dn["deliver"]("aa" * 16, "x", hold=True)
+chk("a held message is sent DIRECT first", sent[-1].desired_method == DIRECT)
+first = sent[-1]; first.failed_callback(first)
+chk("and when it fails, a copy goes to the hub", sent[-1] is not first and sent[-1].desired_method == PROPAGATED and sent[-1].content == "x")
+chk("the copy has no callback of its own (no loop)", sent[-1].failed_callback is None)
+dn["mailbox"]["hub"] = None
+dn["deliver"]("aa" * 16, "y", hold=True); n = len(sent); sent[-1].failed_callback(sent[-1])
+chk("with no hub known, a failed message is only logged", len(sent) == n)
+dn["deliver"]("aa" * 16, "alert", hold=False)
+chk("an alert carries no fallback", sent[-1].failed_callback is None)
+heard_ident[0] = None
+n = len(sent)
+chk("a reply to someone never heard sends nothing", dn["deliver"]("bb" * 16, "z", hold=True) is False and len(sent) == n)
+heard_ident[0] = object()
+dn["deliver"]("cc" * 16, "w")
+chk("and a message sent without hold has no fallback either", sent[-1].failed_callback is None)
+chk("replies hold by default, and hello's answers do not",
+    "hold: bool = True" in src[src.index("def reply("):src.index("\n\n\ndef interfaces")]
+    and src.count("hold=False") >= 3)
+
+# /health says what the mailbox holds: on a hub, its address and what it keeps; on any node, the hub it uses
+def health(on, hub):
+    ns = {"json": json, "DESTS": [], "announcing": False, "interfaces": lambda: [],
+          "mailbox": {"on": on, "hub": hub}, "me": fake(hash=b"me"), "PRESENCE": fake(hash=b"p"),
+          "RNS": fake(hexrep=staticmethod(lambda b, delimit=True: b.hex()),
+                      Reticulum=fake(transport_enabled=staticmethod(lambda: on))),
+          "router": fake(propagation_entries={"a": 1, "b": 2}, peers={},
+                         message_storage_size=staticmethod(lambda: 100 if on else None),
+                         propagation_destination=fake(hash=bytes.fromhex("ee" * 16)))}
+    exec(compile(lift("def mailbox_health", "\n\nclass H("), "bridge-health", "exec"), ns)  # noqa: S102
+    return handler(ns, "GET", "/health")[1]["mailbox"]
+chk("/health on a hub says what its mailbox holds",
+    health(True, None) == {"on": True, "address": "ee" * 16, "hub": None, "messages": 2, "bytes": 100, "peers": 0})
+chk("and on a node, which hub it uses",
+    health(False, bytes.fromhex("ab" * 16)) == {"on": False, "address": None, "hub": "ab" * 16, "messages": 0, "bytes": 0, "peers": 0})
+
+# Review of the whole branch (9 Dec): a mailbox that raises must not silence presence; a failed callback that raises must
+# not reach LXMF's job thread; the hub does not peer with other mailboxes it hears.
+ns, said, defaults = run_loop([(0, ME)], mailbox_raises=True)
+chk("a mailbox that raises does not stop presence from going out", len(said) == 1 and ns["announcing"] is True)
+dn = deliver_ns()
+dn["deliver"]("aa" * 16, "x", hold=True)
+dn["router"].handle_outbound = staticmethod(lambda m: (_ for _ in ()).throw(RuntimeError("no stamp cost known")))
+try:
+    sent[-1].failed_callback(sent[-1]); chk("a copy to the hub that raises is logged, not thrown into LXMF", True)
+except Exception as e:                                      # noqa: BLE001
+    chk(f"a copy to the hub that raises is logged, not thrown into LXMF (raised {type(e).__name__})", False)
+chk("the hub keeps no mail for other mailboxes it hears", "autopeer=False" in src)
 
 print("peers survive a restart, presence listens, the hub shows, the inbox keeps hellos, and only the node's own people act" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)
