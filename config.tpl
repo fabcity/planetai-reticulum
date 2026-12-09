@@ -9,7 +9,7 @@
 #   RNode:      a LoRa radio on USB. Commented out: needs the device passed into the container (Linux only;
 #               macOS Docker cannot see USB serial) and the frequency for your region.
 [reticulum]
-  enable_transport = No          # Yes only on a hub: it passes other nodes' announces and messages on
+  enable_transport = No          # Yes only on a hub: it passes other nodes' announces and messages on, and keeps mail for them when its node says so
   share_instance = Yes
   shared_instance_port = 37428
   instance_control_port = 37429

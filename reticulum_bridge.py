@@ -13,6 +13,9 @@ What it gives the node:
     node's language, and `act 45` still works. Words after the number are the note. Only from an address the node
     sends its alerts to: anyone else gets one reply saying so, and nothing is written
   · an outbox: POST /send {"text": ...} delivers the text to every LXMF destination in RETICULUM_ALERT_DESTINATIONS
+  · a mailbox: on a hub whose node says so, messages for nodes and phones that are offline wait here until they connect
+    again (encrypted to the reader, so the hub cannot open them, up to 512 MB); every node sends its replies to the hub
+    when it cannot reach the reader, and collects what waited for it every 15 minutes. Alerts never wait there
   · hello: on the programme's inbox, a message `hello <entry as JSON>` asking to be listed is kept for a person to read
     (GET /inbox); on any node, POST /hello sends this node's entry to the inbox and returns what the inbox answered
 
@@ -489,6 +492,17 @@ def interfaces() -> list:
             for i in RNS.Transport.interfaces if getattr(i, "parent_interface", None) is None]
 
 
+def mailbox_health() -> dict:
+    """What /health says about the mailbox: on a hub its address and what it keeps (counts only, never a message), on any
+    node the hub it sends to."""
+    on = mailbox["on"]
+    return {"on": on, "address": router.propagation_destination.hash.hex() if on else None,
+            "hub": mailbox["hub"].hex() if mailbox["hub"] else None,
+            "messages": len(router.propagation_entries) if on else 0,
+            "bytes": (router.message_storage_size() or 0) if on else 0,
+            "peers": len(router.peers) if on else 0}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _json(self, code, obj):
@@ -499,7 +513,8 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "address": RNS.hexrep(me.hash, delimit=False),
                              "destinations": len(DESTS), "announcing": announcing,
                              "presence": RNS.hexrep(PRESENCE.hash, delimit=False),
-                             "transport": RNS.Reticulum.transport_enabled(), "interfaces": interfaces()})
+                             "transport": RNS.Reticulum.transport_enabled(), "interfaces": interfaces(),
+                             "mailbox": mailbox_health()})
         elif self.path == "/inbox":
             with inbox_lock:
                 rows = sorted(inbox.values(), key=lambda r: -r["at"])

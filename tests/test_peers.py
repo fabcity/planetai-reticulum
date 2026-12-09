@@ -521,5 +521,21 @@ chk("replies hold by default, and hello's answers do not",
     "hold: bool = True" in src[src.index("def reply("):src.index("\n\n\ndef interfaces")]
     and src.count("hold=False") >= 3)
 
+# /health says what the mailbox holds: on a hub, its address and what it keeps; on any node, the hub it uses
+def health(on, hub):
+    ns = {"json": json, "DESTS": [], "announcing": False, "interfaces": lambda: [],
+          "mailbox": {"on": on, "hub": hub}, "me": fake(hash=b"me"), "PRESENCE": fake(hash=b"p"),
+          "RNS": fake(hexrep=staticmethod(lambda b, delimit=True: b.hex()),
+                      Reticulum=fake(transport_enabled=staticmethod(lambda: on))),
+          "router": fake(propagation_entries={"a": 1, "b": 2}, peers={},
+                         message_storage_size=staticmethod(lambda: 100 if on else None),
+                         propagation_destination=fake(hash=bytes.fromhex("ee" * 16)))}
+    exec(compile(lift("def mailbox_health", "\n\nclass H("), "bridge-health", "exec"), ns)  # noqa: S102
+    return handler(ns, "GET", "/health")[1]["mailbox"]
+chk("/health on a hub says what its mailbox holds",
+    health(True, None) == {"on": True, "address": "ee" * 16, "hub": None, "messages": 2, "bytes": 100, "peers": 0})
+chk("and on a node, which hub it uses",
+    health(False, bytes.fromhex("ab" * 16)) == {"on": False, "address": None, "hub": "ab" * 16, "messages": 0, "bytes": 0, "peers": 0})
+
 print("peers survive a restart, presence listens, the hub shows, the inbox keeps hellos, and only the node's own people act" if not fails else f"{fails} failed")
 raise SystemExit(1 if fails else 0)

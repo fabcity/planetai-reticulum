@@ -4,7 +4,7 @@ The Reticulum bridge for a [PLANETAI node](https://github.com/fabcity/planetai-n
 address, so people can write to it from Sideband or NomadNet over the LAN, the tailnet or a LoRa radio, with no
 internet in between.
 
-It runs in its own container, beside the node, and does five things:
+It runs in its own container, beside the node, and does six things:
 
 - announces the node's LXMF address
 - turns an answer to an alert into an action on the node, the same as the buttons under a Telegram message. A
@@ -19,6 +19,13 @@ It runs in its own container, beside the node, and does five things:
 - sends the node's `hello`, its ask to be on the programme's list, to the inbox `registry.json` names, and returns
   what the inbox answered (`POST /hello`). On the inbox's own node it keeps the hellos that arrive, one per sender,
   for a person to read before anything is listed (`GET /inbox`)
+- on a hub whose node says so, keeps messages for nodes and phones that are offline until they connect again (see
+  "The mailbox" below). Every node sends its replies to the hub when it cannot reach the reader, and collects what
+  waited for it every 15 minutes
+
+What it carries over Reticulum is what a person reads: messages, and the node's presence. Data moves between nodes over
+HTTPS, and nothing that arrives over Reticulum is turned into readings, exports or training data by this bridge or by
+the node.
 
 The node talks to it over HTTP only (`/health`, `/peers`, `/send`, `/hello`, `/inbox`), and it talks back to the node's API. It never
 sees the node's `.env`: compose hands it eight variables and that is all it reads.
@@ -73,6 +80,25 @@ To make a node a hub:
    connected (`clients`). On a node that dials a hub, `Fab City hub` is `online` while its openssl runs. openssl
    exits when the connection or the certificate fails, so a hub that refuses shows as down within seconds, and a
    connection still being set up already shows as up.
+
+4. Turn the mailbox on from the node (`planetai reticulum` asks on a hub; the setting is `RETICULUM_PROPAGATION=1`).
+   Within a minute `/health` shows `mailbox.on: true` and the mailbox's `address`. Put that address in the registry
+   as `propagation`, and every node that reads the registry uses this hub as its mailbox.
+
+### The mailbox
+
+Reticulum messages are encrypted to the person who reads them, so the hub stores what it cannot open. It keeps up to
+512 MB, and a message waits until its reader connects or LXMF expires it. A sender pays a small proof-of-work stamp
+to leave a message there (cost 13, the lowest LXMF allows, so a Raspberry Pi can afford it).
+
+- A reply from the bridge goes direct first. If that fails, a copy is left at the hub, and the reader collects it on
+  their next round.
+- Alerts never wait at the hub: an alert that arrives hours late is wrong. They, the hello and the answers to a hello
+  go direct only.
+- The bridge never logs or stores the text of a message it holds for someone else.
+- Turning the mailbox off takes effect when the bridge restarts, so a setting change never drops the store.
+- `/health` shows `mailbox`: `on`, `address` (the hub's mailbox), `hub` (the one this node uses), `messages`,
+  `bytes` and `peers`.
 
 To route, Reticulum keeps paths and known identities. The hub's bridge, like every node's, also keeps the presence
 announces it hears in `/data/peers.json`: each node's name, id, rough map cell and when it was heard. Each node
